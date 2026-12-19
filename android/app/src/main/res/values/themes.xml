@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+    <!-- Holo 主题从 Android 3.2 起就有，4.4 盒子能正常加载；Material 主题是 5.0 才有的，低版本会崩 -->
+    <style name="AppTheme" parent="@android:style/Theme.Holo.NoActionBar.Fullscreen">
         <item name="android:windowBackground">#06070A</item>
         <item name="android:windowFullscreen">true</item>
         <item name="android:windowActionBar">false</item>

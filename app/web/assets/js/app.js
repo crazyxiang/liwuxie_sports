@@ -18,12 +18,36 @@
     return (window.API_BASE || (m ? decodeURIComponent(m[1]) : '')).replace(/\/+$/, '');
   })();
 
+  // 线上后端（打卡 / 中转兜底）地址：留空表示不写死任何域名。
+  // 以后绑了正式固定域名填到这里；也可在远程 kobe.json 的 tribute.api 配置，热更新不用重装。
+  var TRIBUTE_CLOUD = '';
+
+  // 主 base：App 壳是本机 127.0.0.1:8099，网页版同源留空。
+  // 中转兜底地址为空时不启用，App 只走本机直连。
+  var PRIMARY_BASE = API_BASE;
+  var RELAY_BASE = TRIBUTE_CLOUD;
+  var ACTIVE_BASE = PRIMARY_BASE;
+
   function api(path) {
-    return API_BASE + path;
+    return ACTIVE_BASE + path;
   }
 
-  // 线上唯一数据源：电视 / 手机 App 里打卡直连这里，保证和网页是同一份数据
-  var TRIBUTE_CLOUD = 'https://37losonelorqwuwhzj1.traesite.cn';
+  // 数据接口请求：主 base 优先；配置了中转兜底地址时，失败自动回退中转。
+  function req(path, options) {
+    function go(base) {
+      return fetch(base + path, options).then(function (res) {
+        if (!res.ok && base !== RELAY_BASE) throw new Error('http ' + res.status);
+        return res;
+      });
+    }
+    if (PRIMARY_BASE && RELAY_BASE && PRIMARY_BASE !== RELAY_BASE) {
+      return go(PRIMARY_BASE).catch(function () {
+        ACTIVE_BASE = RELAY_BASE;
+        return go(RELAY_BASE);
+      });
+    }
+    return go(PRIMARY_BASE);
+  }
 
   // NBA 30 支球队的中文名 → 本地队徽文件名
   var TEAM_LOGO = {
@@ -687,7 +711,7 @@
     el.updated.textContent = '加载中…';
     if (!state.items.length) el.grid.innerHTML = skeletons(8);
 
-    fetch(api('/api/replays?category=basketball&page=' + next + (noCache || state.noCacheAll ? '&refresh=1' : '')))
+    req('/api/replays?category=basketball&page=' + next + (noCache || state.noCacheAll ? '&refresh=1' : ''))
       .then(function (res) {
         return res.json().then(function (data) {
           if (data.error) throw new Error(data.detail || data.error);
@@ -781,7 +805,7 @@
       el.rankBody.innerHTML = '<div class="notice"><strong>加载中…</strong></div>';
     }
 
-    fetch(api('/api/rank?kind=' + kind + (force ? '&refresh=1' : '')))
+    req('/api/rank?kind=' + kind + (force ? '&refresh=1' : ''))
       .then(function (res) {
         return res.json().then(function (data) {
           if (data.error) throw new Error(data.detail || data.error);
@@ -908,7 +932,7 @@
     state.schLoading = true;
     el.schBody.innerHTML = '<div class="notice"><strong>加载中…</strong></div>';
 
-    fetch(api('/api/schedule?date=' + encodeURIComponent(date) + (force ? '&refresh=1' : '')))
+    req('/api/schedule?date=' + encodeURIComponent(date) + (force ? '&refresh=1' : ''))
       .then(function (res) {
         return res.json().then(function (data) {
           if (data.error) throw new Error(data.detail || data.error);
@@ -1041,7 +1065,7 @@
     el.liveList.innerHTML =
       '<div class="notice"><strong>直播加载中…</strong><span>正在拉取最新赛程</span></div>';
 
-    fetch(api('/api/lives?sport=all' + (force ? '&refresh=1' : '')))
+    req('/api/lives?sport=all' + (force ? '&refresh=1' : ''))
       .then(function (res) {
         return res.json().then(function (data) {
           if (data.error) throw new Error(data.detail || data.error);
@@ -1102,7 +1126,7 @@
     showPlayerTip('按 OK 全屏观看 · 返回键退出', 3500);
     window.scrollTo(0, 0);
 
-    fetch(api('/api/live?u=' + encodeURIComponent(url)))
+    req('/api/live?u=' + encodeURIComponent(url))
       .then(function (res) {
         return res.json().then(function (data) {
           if (data.error) throw new Error(data.detail || data.error);
@@ -1638,7 +1662,7 @@
     var page = 1;
 
     function step() {
-      fetch(api('/api/replays?category=basketball&page=' + page + (force ? '&refresh=1' : '')))
+      req('/api/replays?category=basketball&page=' + page + (force ? '&refresh=1' : ''))
         .then(function (res) {
           return res.json().then(function (data) {
             if (data.error) throw new Error(data.detail || data.error);
@@ -1783,7 +1807,7 @@
   function loadKobeData(force) {
     if (kobeDataReq && !force) return kobeDataReq;
     kobeDataError = false;
-    kobeDataReq = fetch(api('/api/kobe' + (force ? '?refresh=1' : '')), { cache: force ? 'no-store' : 'default' })
+    kobeDataReq = req('/api/kobe' + (force ? '?refresh=1' : ''), { cache: force ? 'no-store' : 'default' })
       .then(function (res) {
         return res.json().then(function (data) {
           if (data && data.error) throw new Error(data.detail || data.error);
@@ -1997,8 +2021,7 @@
       if (/^https?:\/\//i.test(base)) return base;
       return api(base.charAt(0) === '/' ? base : '/' + base);
     }
-    // App / 电视端：后端只是本机服务，打卡必须直连线上，才能和网页共用一份数据
-    if (API_BASE) return TRIBUTE_CLOUD + '/api/tribute';
+    // 未配置线上后端时走本机服务；正式域名可在远程 tribute.api 里填，热更新生效
     return api('/api/tribute');
   }
 
@@ -2540,6 +2563,17 @@
     }
   }
 
+  /** 手机壳里让原生层跟着切横屏 / 竖屏（电视端无副作用） */
+  function nativeRotate(on) {
+    try {
+      if (window.NativeApp && window.NativeApp.setFullscreen) {
+        window.NativeApp.setFullscreen(on ? '1' : '0');
+      }
+    } catch (err) {
+      /* 忽略：网页里没有原生层 */
+    }
+  }
+
   function setPlayerFull(full) {
     state.playerFull = full;
     el.playerWrap.classList.toggle('is-full', full);
@@ -2548,7 +2582,9 @@
       el.fullBtn.textContent = full ? '退出全屏' : '全屏播放';
       el.fullBtn.classList.toggle('is-active', full);
     }
+    nativeRotate(full);
     if (full) {
+      if (document.body.classList.contains('is-touch')) showBar(3200);
       nativeFull(true);
       var web = document.body.classList.contains('is-web');
       showPlayerTip(
@@ -2793,7 +2829,7 @@
     showPlayerTip('按 OK 全屏播放', 2600);
     window.scrollTo(0, 0);
 
-    fetch(api('/api/replay?id=' + encodeURIComponent(id)))
+    req('/api/replay?id=' + encodeURIComponent(id))
       .then(function (res) {
         return res.json().then(function (data) {
           if (data.error) throw new Error(data.detail || data.error);
@@ -3076,58 +3112,114 @@
     showBar(2200);
   }
 
-  function ratioOfEvent(e) {
+  function eventX(e) {
+    var t = null;
+    if (e.touches && e.touches.length) t = e.touches[0];
+    else if (e.changedTouches && e.changedTouches.length) t = e.changedTouches[0];
+    if (t) return t.clientX;
+    return e.clientX || 0;
+  }
+
+  function eventY(e) {
+    var t = null;
+    if (e.touches && e.touches.length) t = e.touches[0];
+    else if (e.changedTouches && e.changedTouches.length) t = e.changedTouches[0];
+    if (t) return t.clientY;
+    return e.clientY || 0;
+  }
+
+  function ratioFromX(x) {
     var rect = el.pbTrack.getBoundingClientRect();
-    var x = (e.clientX || 0) - rect.left;
     if (!rect.width) return 0;
-    return Math.min(1, Math.max(0, x / rect.width));
+    return Math.min(1, Math.max(0, (x - rect.left) / rect.width));
+  }
+
+  function ratioOfEvent(e) {
+    return ratioFromX(eventX(e));
   }
 
   function initWebPlayer() {
-    if (inNativeShell()) return; // APK 内不折腾
-    document.body.classList.add('is-web');
-
-    if (el.pbFull) el.pbFull.hidden = false;
+    var native = inNativeShell();
+    if (!native) {
+      document.body.classList.add('is-web');
+      if (el.pbFull) el.pbFull.hidden = false;
+    }
+    // 手机 / 平板（触屏）单独标记，电视遥控器不受影响
+    var touch = false;
+    try {
+      touch = ('ontouchstart' in window) || (navigator.maxTouchPoints || 0) > 0;
+    } catch (err) {
+      touch = false;
+    }
+    if (touch) document.body.classList.add('is-touch');
 
     // 点 / 拖进度条 → 就地跳转播放（直播页是 iframe，跳过）
-    if (el.pbTrack) {
+    // 网页和手机壳都要，电视没有触屏事件，加了也不影响遥控器
+    if (el.pbTrack && el.playerBar) {
       var dragging = false;
 
-      el.pbTrack.addEventListener('pointerdown', function (e) {
-        if (state.screen !== 'replay' || state.isLive) return;
+      function usable() {
+        return state.screen === 'replay' && !state.isLive;
+      }
+
+      function barHit(x, y) {
+        var r = el.pbTrack.getBoundingClientRect();
+        // 触屏时把可点区域的上下各放宽 26px，手指也点得中
+        var pad = touch ? 26 : 0;
+        return x >= r.left - pad && x <= r.right + pad &&
+          y >= r.top - pad && y <= r.bottom + Math.max(pad, 8);
+      }
+
+      // 触屏：按下定位、按住拖动、松手结束；绑整个控制条，外扩区也点得到
+      el.playerBar.addEventListener('touchstart', function (e) {
+        if (!usable()) return;
+        if (!barHit(eventX(e), eventY(e))) return;
+        dragging = true;
+        e.preventDefault();
+        showBar(0);
+        seekToRatio(ratioOfEvent(e));
+      }, { passive: false });
+
+      el.playerBar.addEventListener('touchmove', function (e) {
+        if (!dragging || !usable()) return;
+        e.preventDefault();
+        seekToRatio(ratioOfEvent(e));
+      }, { passive: false });
+
+      ['touchend', 'touchcancel'].forEach(function (name) {
+        el.playerBar.addEventListener(name, function () { dragging = false; });
+      });
+
+      // 鼠标：按下定位，拖出轨道也能继续拖，松手结束
+      el.playerBar.addEventListener('mousedown', function (e) {
+        if (!usable()) return;
+        if (!barHit(e.clientX, e.clientY)) return;
         dragging = true;
         e.preventDefault();
         e.stopPropagation();
+        showBar(0);
         seekToRatio(ratioOfEvent(e));
       });
 
-      el.pbTrack.addEventListener('pointermove', function (e) {
-        if (!dragging || state.screen !== 'replay' || state.isLive) return;
-        e.stopPropagation();
-        seekToRatio(ratioOfEvent(e));
+      document.addEventListener('mousemove', function (e) {
+        if (!dragging || !usable()) return;
+        seekToRatio(ratioFromX(e.clientX));
       });
 
-      ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (name) {
-        el.pbTrack.addEventListener(name, function () {
-          dragging = false;
-        });
-      });
+      document.addEventListener('mouseup', function () { dragging = false; });
 
       // 进度条区域的点击不要穿透成「放大 / 暂停」
-      el.pbTrack.addEventListener('click', function (e) {
-        e.stopPropagation();
+      el.playerBar.addEventListener('click', function (e) {
+        if (barHit(eventX(e), eventY(e))) e.stopPropagation();
+        if (e.target === el.pbFull || (el.pbFull && el.pbFull.contains(e.target))) {
+          e.stopPropagation();
+        }
       });
-
-      var pbWrap = el.pbTrack.parentNode;
-      if (pbWrap) {
-        pbWrap.addEventListener('click', function (e) {
-          if (el.pbTrack.contains(e.target) || e.target === el.pbFull) e.stopPropagation();
-        });
-      }
     }
 
-    // 右下角全屏按钮
+    // 右下角全屏按钮（手机壳里也显示，手指一点就全屏/退出）
     if (el.pbFull) {
+      if (touch) el.pbFull.hidden = false;
       el.pbFull.addEventListener('click', function (e) {
         e.preventDefault();
         e.stopPropagation();
@@ -3608,30 +3700,36 @@
     });
   });
 
-  // 鼠标点视频也能全屏 / 暂停
+  // 点视频：非全屏进入全屏；全屏中单击唤条 / 暂停，快速双击退出全屏
   el.playerWrap.addEventListener('click', function () {
     if (state.screen !== 'replay') return;
 
-    // 网页端全屏状态：单击暂停/播放，快速双击直接退出全屏
-    if (state.playerFull && document.body.classList.contains('is-web')) {
-      wrapClickCount += 1;
-      if (wrapClickCount === 1) {
-        clearTimeout(wrapClickTimer);
-        wrapClickTimer = setTimeout(function () {
-          wrapClickCount = 0;
-          if (state.playerFull) togglePlay();
-        }, 260);
-      } else {
-        clearTimeout(wrapClickTimer);
-        wrapClickTimer = null;
-        wrapClickCount = 0;
-        exitPlayerFull();
-      }
+    var isTouch = document.body.classList.contains('is-touch');
+
+    if (!state.playerFull) {
+      enterPlayerFull();
       return;
     }
 
-    if (state.playerFull) togglePlay();
-    else enterPlayerFull();
+    wrapClickCount += 1;
+    if (wrapClickCount === 1) {
+      clearTimeout(wrapClickTimer);
+      wrapClickTimer = setTimeout(function () {
+        wrapClickCount = 0;
+        if (!state.playerFull) return;
+        // 触屏第一下先把控制条叫出来，控制条已在才暂停；网页端单击即暂停
+        if (isTouch && !(el.playerBar && el.playerBar.classList.contains('show'))) {
+          showBar(3200);
+        } else if (!state.isLive) {
+          togglePlay();
+        }
+      }, 260);
+    } else {
+      clearTimeout(wrapClickTimer);
+      wrapClickTimer = null;
+      wrapClickCount = 0;
+      exitPlayerFull();
+    }
   });
 
   // 线路左侧的全屏按钮

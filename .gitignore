@@ -12,6 +12,10 @@ android/local.properties
 *.jks
 *.keystore
 
+# 网页下载位最新 APK 入库（旧版 tv-2.0、根目录备份包仍忽略）
+!app/web/apk_package/liwuxie-tv.apk
+!app/web/apk_package/liwuxie-phone.apk
+
 # 编辑器 / 系统
 .idea/
 .vscode/

@@ -3,14 +3,14 @@ plugins {
 }
 
 android {
-    namespace 'com.wuxie.sports'
+    namespace 'com.liwuxie.sports'
     compileSdk 34
 
     defaultConfig {
-        applicationId 'com.wuxie.sports'
-        minSdk 21
-        targetSdk 34
-        versionCode 1
+        applicationId 'com.liwuxie.sports'
+        minSdk 19
+        targetSdk 28
+        versionCode 3
         versionName '1.0.0'
     }
 

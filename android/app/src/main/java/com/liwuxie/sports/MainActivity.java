@@ -1,8 +1,9 @@
-package com.wuxie.sports;
+package com.liwuxie.sports;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -14,7 +15,6 @@ import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
-import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -76,11 +76,6 @@ public class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 return openExternal(url);
-            }
-
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return openExternal(request.getUrl().toString());
             }
         });
 
@@ -147,6 +142,28 @@ public class MainActivity extends Activity {
                 @Override
                 public void run() {
                     openExternal(url);
+                }
+            });
+        }
+
+        /**
+         * 页面放大播放 / 退出放大时调用：
+         * 手机切横屏（电视本来横屏，无影响），保证全屏后画面是横的而不是竖着一条。
+         */
+        @JavascriptInterface
+        public void setFullscreen(final String on) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if ("1".equals(on)) {
+                            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+                        } else {
+                            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                        }
+                    } catch (Exception ignored) {
+                        /* 个别电视盒子不支持动态改方向，忽略即可 */
+                    }
                 }
             });
         }

@@ -8,7 +8,10 @@
  *  - m3u8 里的切片地址用 HMAC 签名，避免这个 Worker 变成公开代理被刷额度
  */
 
-const SITE = 'https://www.doubaozhibo.com';
+const SITE = 'https://www.xixizb.com';
+const REPLAY_API = SITE + '/api/v1/replays';
+const NBA_LEAGUE = 'NBA';
+const REPLAY_PAGE_SIZE = 12;
 const QQ = 'https://matchweb.sports.qq.com';
 const JRKAN = 'https://www.jrkan77.com';
 const NBA_ID = '100000';
@@ -1131,6 +1134,147 @@ async function handleTributeStats(request, url, env) {
   return json({ count: base + (meta.total || 0), realCount: meta.total || 0, base, updatedAt: meta.updatedAt || '', recent, store: store.kind });
 }
 
+
+// ---------------- 录像（新站 xixizb：/api/v1/replays 反向 JSON） ----------------
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+/** 上游给的是 UTC 的 startsAt，这里按北京时间格式化 */
+function replayTime(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return { date: '', time: '', cn: '' };
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  const day = d.getDate();
+  return {
+    date: `${y}-${pad2(m)}-${pad2(day)}`,
+    time: `${pad2(m)}/${pad2(day)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`,
+    cn: `${y}年${m}月${day}日`
+  };
+}
+
+/** 上游一页 20 条「线路」，同一场比赛的多条线路 matchId 相同 */
+async function fetchReplayRows(page) {
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const text = await fetchText(`${REPLAY_API}?page=${page}`, SITE + '/');
+      const data = JSON.parse(text);
+      return Array.isArray(data.items) ? data.items : [];
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 300 + attempt * 500));
+    }
+  }
+  throw lastErr;
+}
+
+async function fetchReplayRowsByMatch(matchId) {
+  const text = await fetchText(`${REPLAY_API}?matchId=${encodeURIComponent(matchId)}`, SITE + '/');
+  const data = JSON.parse(text);
+  return Array.isArray(data.items) ? data.items : [];
+}
+
+/**
+ * 列表：边翻上游页边把同一场比赛的线路聚合成一张卡片（上游一页 20 条里
+ * 只有几条是 NBA），按「已聚合的比赛数」分页，翻够本页数量就停。
+ */
+const scan = { at: 0, nextPage: 1, done: false, order: [], variants: new Map(), seen: new Set() };
+
+function resetScan() {
+  scan.at = Date.now();
+  scan.nextPage = 1;
+  scan.done = false;
+  scan.order = [];
+  scan.variants = new Map();
+  scan.seen = new Set();
+}
+
+async function ensureScan(page) {
+  const need = page * REPLAY_PAGE_SIZE;
+  while (scan.order.length < need && !scan.done) {
+    let rows;
+    try {
+      rows = await fetchReplayRows(scan.nextPage);
+    } catch {
+      scan.done = true;
+      break;
+    }
+    scan.nextPage += 1;
+    if (!rows.length) { scan.done = true; break; }
+
+    for (const row of rows) {
+      if (row.league !== NBA_LEAGUE) continue;
+      const mid = String(row.matchId || '');
+      if (!mid) continue;
+      if (!scan.seen.has(mid)) {
+        scan.seen.add(mid);
+        scan.order.push(mid);
+        scan.variants.set(mid, []);
+      }
+      const list = scan.variants.get(mid);
+      if (!list.some((v) => v.url === row.url)) list.push(row);
+    }
+
+    if (rows.length < 20) scan.done = true;
+    if (scan.nextPage > 80) scan.done = true;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+}
+
+function absUrl(src) {
+  if (!src) return '';
+  if (src.startsWith('//')) return 'https:' + src;
+  if (src.startsWith('/')) return SITE + src;
+  return src;
+}
+
+/** 上游没截图时会塞占位图，直接用会显示成裂图，这里当作没有封面 */
+function coverOf(src) {
+  const url = absUrl(src || '');
+  return /replay-default\.svg/.test(url) ? '' : url;
+}
+
+/** 一场比赛 → 列表卡片（字段与老站点一致，前端不用改） */
+function matchFromRows(matchId, rows) {
+  const sorted = rows.slice().sort((a, b) => (Number(a.sort) || 0) - (Number(b.sort) || 0));
+  const primary = sorted.find((r) => /中文高清/.test(r.title || '')) || sorted[0] || {};
+  const t = replayTime(primary.startsAt);
+
+  return {
+    id: `/replay/${matchId}`,
+    url: `${SITE}/matches/${matchId}`,
+    title: `${t.cn} ${primary.home || ''} vs ${primary.away || ''} 赛事回放`,
+    cover: coverOf(primary.thumbnailPath),
+    time: t.time,
+    league: primary.league || NBA_LEAGUE,
+    date: t.date,
+    home: primary.home || '',
+    away: primary.away || ''
+  };
+}
+
+function matchLines(rows) {
+  const lines = [];
+  const seen = new Set();
+  const sorted = rows
+    .filter((r) => r && r.url)
+    .sort((a, b) => (Number(a.sort) || 0) - (Number(b.sort) || 0));
+
+  for (const row of sorted) {
+    if (seen.has(row.url)) continue;
+    seen.add(row.url);
+    const full = row.title || '回放';
+    lines.push({ label: full.replace(/回放$/, '') || '回放', full, url: row.url });
+  }
+  return lines;
+}
+
+// 边缘实例内的短缓存，避免同一页被连着打爆上游
+const REPLAY_MEM = new Map();
+
 // ---------------- 路由 ----------------
 
 async function handleApi(url, request, env, ctx) {
@@ -1188,17 +1332,28 @@ async function handleApi(url, request, env, ctx) {
     if (!CATEGORIES[category]) return json({ error: '不支持的分类' }, 400);
 
     const force = url.searchParams.get('refresh') === '1';
-    const cacheUrl = `${url.origin}/api/replays?category=${category}&page=${page}`;
+    if (force || (page === 1 && Date.now() - scan.at > 30 * 60 * 1000)) resetScan();
+    if (!scan.at) scan.at = Date.now();
+
+    const mem = REPLAY_MEM.get('list:' + page);
+    if (!force && mem && Date.now() - mem.at < 60000) return json(mem.body);
 
     try {
-      const body = await cachedJson(new Request(cacheUrl), force ? 1 : 600, async () => {
-        const html = await fetchText(`${SITE}/replays?category=${category}&page=${page}`);
-        const parsed = parseList(html);
-        parsed.items = parsed.items.filter((it) => it.league === 'NBA');
-        return { ...parsed, category, updatedAt: Date.now() };
-      }, { ctx, force });
-      return body;
+      await ensureScan(page);
+
+      const start = (page - 1) * REPLAY_PAGE_SIZE;
+      const ids = scan.order.slice(start, start + REPLAY_PAGE_SIZE);
+      const items = ids.map((mid) => matchFromRows(mid, scan.variants.get(mid) || []));
+      const total = scan.order.length;
+      const totalPages = scan.done
+        ? Math.max(1, Math.ceil(total / REPLAY_PAGE_SIZE))
+        : Math.max(page + 1, Math.ceil(total / REPLAY_PAGE_SIZE));
+
+      const body = { items, page, totalPages, total, category, updatedAt: scan.at };
+      REPLAY_MEM.set('list:' + page, { at: Date.now(), body });
+      return json(body);
     } catch (err) {
+      if (mem) return json(mem.body);
       return json({ error: '抓取失败', detail: String(err.message || err) }, 502);
     }
   }
@@ -1282,14 +1437,40 @@ async function handleApi(url, request, env, ctx) {
 
   if (url.pathname === '/api/replay') {
     const id = url.searchParams.get('id') || '';
-    if (!/^\/replay\/\d+-\d+$/.test(id)) return json({ error: 'id 不合法' }, 400);
+    const idM = id.match(/^\/replay\/(\d+)$/);
+    if (!idM) return json({ error: 'id 不合法' }, 400);
+    const matchId = idM[1];
+
+    const force = url.searchParams.get('refresh') === '1';
+    const mem = REPLAY_MEM.get('detail:' + matchId);
+    if (!force && mem && Date.now() - mem.at < 5 * 60 * 1000) return json(mem.body);
 
     try {
-      return await cachedJson(new Request(`${url.origin}/api/replay?id=${encodeURIComponent(id)}`), 300, async () => {
-        const html = await fetchText(`${SITE}${id}?source=dooqiuluxiang`);
-        return { id, url: `${SITE}${id}?source=dooqiuluxiang`, ...parseDetail(html), updatedAt: Date.now() };
-      }, { ctx });
+      let rows = [];
+      try {
+        rows = await fetchReplayRowsByMatch(matchId);
+      } catch {
+        rows = [];
+      }
+      if (!rows.length) rows = scan.variants.get(matchId) || [];
+      if (!rows.length) return json({ error: '没有找到这场比赛的线路' }, 404);
+
+      const base = matchFromRows(matchId, rows);
+      const lines = matchLines(rows);
+      const preferred = lines.findIndex((l) => /中文高清/.test(l.full));
+
+      const body = {
+        id,
+        url: `${SITE}/matches/${matchId}`,
+        title: base.title,
+        cover: base.cover,
+        lines,
+        defaultIndex: preferred >= 0 ? preferred : 0
+      };
+      REPLAY_MEM.set('detail:' + matchId, { at: Date.now(), body });
+      return json(body);
     } catch (err) {
+      if (mem) return json(mem.body);
       return json({ error: '抓取失败', detail: String(err.message || err) }, 502);
     }
   }

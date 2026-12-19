@@ -1,4 +1,4 @@
-package com.wuxie.sports;
+package com.liwuxie.sports;
 
 import android.content.Context;
 
@@ -29,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TimeZone;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -45,7 +46,11 @@ public class TvServer {
 
     public static final int DEFAULT_PORT = 8099;
 
-    private static final String SITE = "https://www.doubaozhibo.com";
+    // 2026-12 起豆包直播改版为西西直播（Nuxt3），回放改走 JSON 接口，不再解析 HTML
+    private static final String SITE = "https://www.xixizb.com";
+    private static final String REPLAY_API = SITE + "/api/v1/replays";
+    /** 一个列表页放多少场比赛（上游按「线路」返回，这里按比赛聚合） */
+    private static final int REPLAY_PAGE_SIZE = 12;
     private static final String QQ = "https://matchweb.sports.qq.com";
     private static final String JRKAN = "https://www.jrkan77.com";
     private static final String NBA_ID = "100000";
@@ -58,10 +63,10 @@ public class TvServer {
             + "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
     /**
-     * 致敬曼巴打卡墙：电视端不做本地存储，全部转发到线上同一份后端，
-     * 这样电脑、手机、电视看到的是同一份数据。可用 -D 参数或代码改这里换地址。
+     * 致敬曼巴打卡墙线上后端地址：留空表示不写死任何域名。
+     * 以后绑了正式固定域名填到这里；未配置时本机不转发云端，打卡接口返回不可用。
      */
-    public static String TRIBUTE_CLOUD = "https://37losonelorqwuwhzj1.traesite.cn";
+    public static String TRIBUTE_CLOUD = "";
 
     private static final long TTL_FOREVER = -1L;
     private static final long TTL_REPLAY = -2L;
@@ -234,6 +239,10 @@ public class TvServer {
      * 把 /api/tribute、/api/tribute/stats 原样转发到线上，读和写都走云端同一份存储。
      */
     private Response proxyTribute(String path, String query, boolean post) {
+        if (TRIBUTE_CLOUD == null || TRIBUTE_CLOUD.trim().isEmpty()) {
+            return json(503, map("error", "未配置线上后端",
+                    "detail", "打卡功能待线上域名配置后启用"));
+        }
         HttpURLConnection conn = null;
         try {
             String target = TRIBUTE_CLOUD + path + (query == null || query.isEmpty() ? "" : "?" + query);
@@ -495,34 +504,45 @@ public class TvServer {
             page = Math.max(1, Integer.parseInt(qs.containsKey("page") ? qs.get("page") : "1"));
         } catch (Exception ignored) {
         }
-        final String cat = category;
         final int pg = page;
-        final boolean force = "1".equals(qs.get("refresh"));
+        final String cat = category;
+        boolean force = "1".equals(qs.get("refresh"));
+
+        synchronized (SCAN_LOCK) {
+            // 首页请求时，半小时以上的旧扫描结果重新来一遍，保证能看到最新比赛
+            if (force || (pg == 1 && SCAN.at > 0 && System.currentTimeMillis() - SCAN.at > 30 * 60 * 1000L)) {
+                resetScan();
+            }
+            if (SCAN.at == 0) SCAN.at = System.currentTimeMillis();
+        }
+
         try {
-            final Map<String, Object> data = new LinkedHashMap<String, Object>();
-            String key = "list:" + category + ":" + page;
-            Object value = cached(key, new Loader() {
-                @Override
-                public Object load() throws Exception {
-                    String html = fetchText(SITE + "/replays?category=" + cat + "&page=" + pg, null);
-                    Map<String, Object> parsed = parseList(html);
-                    List<Object> items = new ArrayList<Object>();
-                    Object raw = parsed.get("items");
-                    if (raw instanceof List) {
-                        for (Object it : (List<?>) raw) {
-                            if (it instanceof Map && "NBA".equals(((Map<?, ?>) it).get("league"))) {
-                                items.add(it);
-                            }
-                        }
-                    }
-                    parsed.put("items", items);
-                    parsed.put("category", cat);
-                    return parsed;
+            ensureScan(pg);
+
+            List<Object> items = new ArrayList<Object>();
+            int total;
+            boolean done;
+            long at;
+            synchronized (SCAN_LOCK) {
+                int start = (pg - 1) * REPLAY_PAGE_SIZE;
+                for (int i = start; i < SCAN.order.size() && items.size() < REPLAY_PAGE_SIZE; i++) {
+                    String mid = SCAN.order.get(i);
+                    items.add(matchFromRows(mid, SCAN.variants.get(mid)));
                 }
-            }, TTL_REPLAY, force);
-            if (value instanceof Map) data.putAll((Map<String, Object>) value);
-            long at = cachedAt(key);
-            data.put("updatedAt", at > 0 ? at : System.currentTimeMillis());
+                total = SCAN.order.size();
+                done = SCAN.done;
+                at = SCAN.at;
+            }
+            int pages = Math.max(1, (total + REPLAY_PAGE_SIZE - 1) / REPLAY_PAGE_SIZE);
+            int totalPages = done ? pages : Math.max(pg + 1, pages);
+
+            Map<String, Object> data = new LinkedHashMap<String, Object>();
+            data.put("items", items);
+            data.put("page", Double.valueOf(pg));
+            data.put("totalPages", Double.valueOf(totalPages));
+            data.put("total", Double.valueOf(total));
+            data.put("category", cat);
+            data.put("updatedAt", Double.valueOf(at > 0 ? at : System.currentTimeMillis()));
             return json(200, data);
         } catch (Exception e) {
             return json(502, map("error", "抓取失败", "detail", msg(e)));
@@ -644,20 +664,50 @@ public class TvServer {
 
     private Response apiReplay(Map<String, String> qs) {
         final String id = qs.containsKey("id") ? qs.get("id") : "";
-        if (!id.matches("^/replay/\\d+-\\d+$")) {
+        Matcher idM = Pattern.compile("^/replay/(\\d+)$").matcher(id);
+        if (!idM.find()) {
             return json(400, map("error", "id 不合法"));
         }
+        final String matchId = idM.group(1);
         try {
-            Object value = cached("detail:" + id, new Loader() {
+            Object value = cached("detail:" + matchId, new Loader() {
                 @Override
                 public Object load() throws Exception {
-                    String html = fetchText(SITE + id + "?source=dooqiuluxiang", null);
-                    return parseDetail(html);
+                    List<Map<String, Object>> rows;
+                    try {
+                        rows = fetchReplayRowsByMatch(matchId);
+                    } catch (Exception e) {
+                        rows = new ArrayList<Map<String, Object>>();
+                    }
+                    if (rows.isEmpty()) {
+                        synchronized (SCAN_LOCK) {
+                            List<Map<String, Object>> scanned = SCAN.variants.get(matchId);
+                            if (scanned != null) rows = new ArrayList<Map<String, Object>>(scanned);
+                        }
+                    }
+
+                    Map<String, Object> base = matchFromRows(matchId, rows);
+                    List<Object> lines = matchLines(rows);
+                    int preferred = -1;
+                    for (int i = 0; i < lines.size(); i++) {
+                        if (String.valueOf(((Map<?, ?>) lines.get(i)).get("full")).contains("中文高清")) {
+                            preferred = i;
+                            break;
+                        }
+                    }
+
+                    Map<String, Object> out = new LinkedHashMap<String, Object>();
+                    out.put("title", base.get("title"));
+                    out.put("cover", base.get("cover"));
+                    out.put("lines", lines);
+                    out.put("defaultIndex", Double.valueOf(preferred >= 0 ? preferred : 0));
+                    return out;
                 }
             }, 5 * 60 * 1000L, false);
+
             Map<String, Object> data = new LinkedHashMap<String, Object>();
             data.put("id", id);
-            data.put("url", SITE + id + "?source=dooqiuluxiang");
+            data.put("url", SITE + "/matches/" + matchId);
             if (value instanceof Map) data.putAll((Map<String, Object>) value);
             return json(200, data);
         } catch (Exception e) {
@@ -810,7 +860,7 @@ public class TvServer {
 
     /** 稿件信息（标题 / 封面 / cid / 时长），缓存 6 小时 */
     @SuppressWarnings("unchecked")
-    private Map<String, Object> biliView(String bv) throws Exception {
+    private Map<String, Object> biliView(final String bv) throws Exception {
         Object value = cached("bili:view:" + bv, new Loader() {
             @Override
             public Object load() throws Exception {
@@ -980,104 +1030,213 @@ public class TvServer {
                 .trim();
     }
 
-    private static Map<String, Object> parseTitle(String title) {
-        Matcher dateM = Pattern.compile("^(\\d{4})年(\\d{1,2})月(\\d{1,2})日\\s*").matcher(title);
-        String rest = title;
-        String date = "";
-        if (dateM.find()) {
-            rest = title.substring(dateM.end());
-            date = dateM.group(1) + "-" + pad2(dateM.group(2)) + "-" + pad2(dateM.group(3));
-        }
-        rest = rest.replaceAll("(赛事回放|录像回放|全场录像|回放|集锦).*$", "").trim();
-
-        Matcher vsM = Pattern.compile("^(.*?)\\s*(?:vs|VS|Vs)\\s*(.*)$").matcher(rest);
-        String home = rest;
-        String away = "";
-        if (vsM.find()) {
-            home = vsM.group(1).trim();
-            away = vsM.group(2).trim();
-        }
-        Map<String, Object> out = new LinkedHashMap<String, Object>();
-        out.put("date", date);
-        out.put("home", home);
-        out.put("away", away);
-        return out;
-    }
-
     private static String pad2(String v) {
         return v.length() >= 2 ? v : "0" + v;
     }
 
-    private static Map<String, Object> parseList(String html) {
-        List<Object> items = new ArrayList<Object>();
-        String[] chunks = html.split("<a href=\"/replay/", -1);
-        for (int i = 1; i < chunks.length; i++) {
-            String chunk = chunks[i];
-            int end = chunk.indexOf("</a>");
-            String cut = end >= 0 ? chunk.substring(0, end) : chunk;
+    /** 列表扫描游标：边翻上游页边把同一场比赛的多条线路聚合成一张卡片 */
+    private static final class ScanState {
+        int nextPage = 1;
+        boolean done = false;
+        long at = 0;
+        final List<String> order = new ArrayList<String>();
+        final Map<String, List<Map<String, Object>>> variants = new LinkedHashMap<String, List<Map<String, Object>>>();
+    }
 
-            Matcher idM = Pattern.compile("^(\\d+-\\d+)\"").matcher(chunk);
-            if (!idM.find()) continue;
-            Matcher titleM = Pattern.compile("(?s)<h2>(.*?)</h2>").matcher(cut);
-            if (!titleM.find()) continue;
+    private static final ScanState SCAN = new ScanState();
+    private static final Object SCAN_LOCK = new Object();
 
-            String id = idM.group(1);
-            String title = stripTags(titleM.group(1));
-            Matcher coverM = Pattern.compile("<img[^>]+src=\"([^\"]+)\"").matcher(cut);
-            Matcher timeM = Pattern.compile("(?s)<time>(.*?)</time>").matcher(cut);
-            Matcher leagueM = Pattern.compile("<span>([^<]*)</span>\\s*<time>").matcher(cut);
+    private static void resetScan() {
+        SCAN.nextPage = 1;
+        SCAN.done = false;
+        SCAN.at = System.currentTimeMillis();
+        SCAN.order.clear();
+        SCAN.variants.clear();
+    }
 
-            Map<String, Object> it = new LinkedHashMap<String, Object>();
-            it.put("id", "/replay/" + id);
-            it.put("url", SITE + "/replay/" + id + "?source=dooqiuluxiang");
-            it.put("title", title);
-            it.put("cover", coverM.find() ? coverM.group(1) : "");
-            it.put("time", timeM.find() ? stripTags(timeM.group(1)) : "");
-            it.put("league", leagueM.find() ? stripTags(leagueM.group(1)) : "");
-            it.putAll(parseTitle(title));
-            items.add(it);
+    private static List<Map<String, Object>> fetchReplayRows(String query) throws Exception {
+        Exception lastErr = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                String text = fetchText(REPLAY_API + query, SITE + "/");
+                List<Map<String, Object>> rows = new ArrayList<Map<String, Object>>();
+                Object json = parseJson(text);
+                if (!(json instanceof Map)) return rows;
+                Object items = ((Map<?, ?>) json).get("items");
+                if (!(items instanceof List)) return rows;
+                for (Object o : (List<?>) items) {
+                    if (o instanceof Map) rows.add((Map<String, Object>) o);
+                }
+                return rows;
+            } catch (Exception e) {
+                lastErr = e;
+                try {
+                    Thread.sleep(300 + attempt * 500L);
+                } catch (InterruptedException ignored) {
+                }
+            }
+        }
+        throw lastErr == null ? new Exception("抓取失败") : lastErr;
+    }
+
+    private static List<Map<String, Object>> fetchReplayRows(int page) throws Exception {
+        return fetchReplayRows("?page=" + page);
+    }
+
+    private static List<Map<String, Object>> fetchReplayRowsByMatch(String matchId) throws Exception {
+        return fetchReplayRows("?matchId=" + URLEncoder.encode(matchId, "UTF-8"));
+    }
+
+    private static void ensureScan(int page) throws Exception {
+        while (true) {
+            int next;
+            synchronized (SCAN_LOCK) {
+                if (SCAN.order.size() >= page * REPLAY_PAGE_SIZE || SCAN.done) return;
+                next = SCAN.nextPage;
+                SCAN.nextPage = next + 1;
+            }
+
+            List<Map<String, Object>> rows;
+            try {
+                rows = fetchReplayRows(next);
+            } catch (Exception e) {
+                // 上游抽风就先停下，别让整个列表接口挂掉
+                synchronized (SCAN_LOCK) {
+                    SCAN.done = true;
+                }
+                return;
+            }
+            synchronized (SCAN_LOCK) {
+                if (rows.isEmpty()) {
+                    SCAN.done = true;
+                    return;
+                }
+                for (Map<String, Object> row : rows) {
+                    if (!"NBA".equals(str(row.get("league")))) continue;
+                    String mid = str(row.get("matchId"));
+                    if (mid.isEmpty()) continue;
+
+                    List<Map<String, Object>> list = SCAN.variants.get(mid);
+                    if (list == null) {
+                        list = new ArrayList<Map<String, Object>>();
+                        SCAN.variants.put(mid, list);
+                        SCAN.order.add(mid);
+                    }
+                    String url = str(row.get("url"));
+                    boolean dup = false;
+                    for (Map<String, Object> v : list) {
+                        if (url.equals(str(v.get("url")))) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) list.add(row);
+                }
+                // 上游不足一页说明到底了；再兜一层，别为了凑数无限翻
+                if (rows.size() < 20) SCAN.done = true;
+                if (SCAN.nextPage > 80) SCAN.done = true;
+            }
+            // 别把上游打得太密，容易被掐
+            try {
+                Thread.sleep(120);
+            } catch (InterruptedException ignored) {
+            }
+        }
+    }
+
+    private static String coverOf(String src) {
+        String url = absUrl(src);
+        // 上游没截图时会塞一张占位图，直接用会显示成裂图，这里当作没有封面
+        return url.contains("replay-default.svg") ? "" : url;
+    }
+
+    private static String absUrl(String src) {
+        if (src == null) return "";
+        if (src.startsWith("//")) return "https:" + src;
+        if (src.startsWith("/")) return SITE + src;
+        return src;
+    }
+
+    private static Date parseUtc(String iso) {
+        if (iso == null || iso.length() < 19) return null;
+        try {
+            SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US);
+            f.setTimeZone(TimeZone.getTimeZone("UTC"));
+            return f.parse(iso.substring(0, 19));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static long sortOf(Map<String, Object> row) {
+        try {
+            return (long) (Double.parseDouble(str(row.get("sort"))) * 1000);
+        } catch (Exception e) {
+            return 0L;
+        }
+    }
+
+    /** 一场比赛 → 列表卡片（字段与老站点一致，前端不用改） */
+    private static Map<String, Object> matchFromRows(String matchId, List<Map<String, Object>> rows) {
+        List<Map<String, Object>> sorted = new ArrayList<Map<String, Object>>(rows);
+        Collections.sort(sorted, new java.util.Comparator<Map<String, Object>>() {
+            @Override
+            public int compare(Map<String, Object> a, Map<String, Object> b) {
+                return Long.compare(sortOf(a), sortOf(b));
+            }
+        });
+
+        Map<String, Object> primary = null;
+        for (Map<String, Object> r : sorted) {
+            if (str(r.get("title")).contains("中文高清")) {
+                primary = r;
+                break;
+            }
+        }
+        if (primary == null && !sorted.isEmpty()) primary = sorted.get(0);
+        if (primary == null) primary = new LinkedHashMap<String, Object>();
+
+        Date when = parseUtc(str(primary.get("startsAt")));
+        String date = "";
+        String time = "";
+        String cn = "";
+        if (when != null) {
+            date = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(when);
+            time = new SimpleDateFormat("MM/dd HH:mm", Locale.US).format(when);
+            cn = new SimpleDateFormat("yyyy年M月d日", Locale.US).format(when);
         }
 
         Map<String, Object> out = new LinkedHashMap<String, Object>();
-        out.put("items", items);
-        Matcher pager = Pattern.compile("<span>\\s*(\\d+)\\s*/\\s*(\\d+)\\s*</span>").matcher(html);
-        int page = 1;
-        int totalPages = 1;
-        if (pager.find()) {
-            try {
-                page = Integer.parseInt(pager.group(1));
-                totalPages = Integer.parseInt(pager.group(2));
-            } catch (Exception ignored) {
-            }
-        }
-        out.put("page", Double.valueOf(page));
-        out.put("totalPages", Double.valueOf(totalPages));
+        out.put("id", "/replay/" + matchId);
+        out.put("url", SITE + "/matches/" + matchId);
+        out.put("title", cn + " " + str(primary.get("home")) + " vs " + str(primary.get("away")) + " 赛事回放");
+        out.put("cover", coverOf(str(primary.get("thumbnailPath"))));
+        out.put("time", time);
+        out.put("league", str(primary.get("league")).isEmpty() ? "NBA" : str(primary.get("league")));
+        out.put("date", date);
+        out.put("home", str(primary.get("home")));
+        out.put("away", str(primary.get("away")));
         return out;
     }
 
-    private static Map<String, Object> parseDetail(String html) {
-        String decoded = html.replace("\\u002F", "/");
-
-        Matcher tm = Pattern.compile("(?s)<title>(.*?)</title>").matcher(html);
-        String title = stripTags(tm.find() ? tm.group(1) : "");
-        title = title.replaceAll("\\s*-\\s*豆包直播.*$", "");
-
-        Matcher coverM = Pattern.compile("https://[^\"]*replay-thumbnails/[^\"]*\\.(?:jpg|png|webp)").matcher(decoded);
-        String cover = coverM.find() ? coverM.group(0) : "";
+    /** 一场比赛的所有线路（标清 / 中文高清 / 英文高清…） */
+    private static List<Object> matchLines(List<Map<String, Object>> rows) {
+        List<Map<String, Object>> sorted = new ArrayList<Map<String, Object>>(rows);
+        Collections.sort(sorted, new java.util.Comparator<Map<String, Object>>() {
+            @Override
+            public int compare(Map<String, Object> a, Map<String, Object> b) {
+                return Long.compare(sortOf(a), sortOf(b));
+            }
+        });
 
         List<Object> lines = new ArrayList<Object>();
         List<String> seen = new ArrayList<String>();
-        Matcher urlM = Pattern.compile("https://[^\"\\s]+?\\.m3u8").matcher(decoded);
-        while (urlM.find()) {
-            String url = urlM.group(0);
-            if (seen.contains(url)) continue;
+        for (Map<String, Object> row : sorted) {
+            String url = str(row.get("url"));
+            if (url.isEmpty() || seen.contains(url)) continue;
             seen.add(url);
-
-            String before = decoded.substring(Math.max(0, urlM.start() - 400), urlM.start());
-            Matcher labels = Pattern.compile("\"([^\"]{1,20}回放)\"").matcher(before);
-            String full = "回放";
-            while (labels.find()) full = labels.group(1);
-
+            String full = str(row.get("title"));
+            if (full.isEmpty()) full = "回放";
             String label = full.replaceAll("回放$", "");
             if (label.isEmpty()) label = "回放";
 
@@ -1087,22 +1246,7 @@ public class TvServer {
             line.put("url", url);
             lines.add(line);
         }
-
-        int preferred = -1;
-        for (int i = 0; i < lines.size(); i++) {
-            Object full = ((Map<?, ?>) lines.get(i)).get("full");
-            if (full != null && String.valueOf(full).contains("中文高清")) {
-                preferred = i;
-                break;
-            }
-        }
-
-        Map<String, Object> out = new LinkedHashMap<String, Object>();
-        out.put("title", title);
-        out.put("cover", cover);
-        out.put("lines", lines);
-        out.put("defaultIndex", preferred >= 0 ? preferred : 0);
-        return out;
+        return lines;
     }
 
     // ---------------- 腾讯体育：排名 / 赛程 ----------------
@@ -1737,7 +1881,7 @@ public class TvServer {
         }
     }
 
-    /** 本机调试用：java com.wuxie.sports.TvServer [port] */
+    /** 本机调试用：java com.liwuxie.sports.TvServer [port] */
     public static void main(String[] args) {
         int port = DEFAULT_PORT;
         if (args.length > 0) port = Integer.parseInt(args[0]);

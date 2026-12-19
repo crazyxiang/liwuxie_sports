@@ -35,7 +35,13 @@ const GH = {
   branch: (process.env.GITHUB_BRANCH || 'main').trim()
 };
 const GH_ON = !!(GH.repo && GH.token);
-const SITE = 'https://www.doubaozhibo.com';
+// 新版站点（2026-12 起豆包直播改版为西西直播，页面结构从 Nuxt2 换成 Nuxt3，
+// 回放数据改走 JSON 接口，这里不再解析 HTML）
+const SITE = 'https://www.xixizb.com';
+const REPLAY_API = SITE + '/api/v1/replays';
+// 一个列表页放多少场比赛（每场有多条线路，上游接口是按线路返回的，这里按比赛聚合）
+const REPLAY_PAGE_SIZE = 12;
+const NBA_LEAGUE = 'NBA';
 const QQ = 'https://matchweb.sports.qq.com';
 const NBA_ID = '100000'; // 腾讯体育的 NBA 赛事 ID
 
@@ -206,89 +212,149 @@ function stripTags(html) {
 }
 
 /** 把 "2026年11月17日 太阳 vs 掘金 赛事回放" 拆成结构化字段 */
-function parseTitle(title) {
-  const dateM = title.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日\s*/);
-  const rest = title
-    .slice(dateM ? dateM[0].length : 0)
-    .replace(/(赛事回放|录像回放|全场录像|回放|集锦).*$/, '')
-    .trim();
-
-  const vsM = rest.match(/^(.*?)\s*(?:vs|VS|Vs)\s*(.*)$/);
-  const home = vsM ? vsM[1].trim() : rest;
-  const away = vsM ? vsM[2].trim() : '';
-
-  const date = dateM
-    ? `${dateM[1]}-${('0' + dateM[2]).slice(-2)}-${('0' + dateM[3]).slice(-2)}`
-    : '';
-
-  return { date, home, away };
+function pad2(n) {
+  return String(n).padStart(2, '0');
 }
 
-function parseList(html) {
-  const items = [];
-  const chunks = html.split('<a href="/replay/').slice(1);
-
-  for (const chunk of chunks) {
-    const cut = chunk.slice(0, chunk.indexOf('</a>'));
-    const idM = chunk.match(/^(\d+-\d+)"/);
-    if (!idM) continue;
-
-    const titleM = cut.match(/<h2>([\s\S]*?)<\/h2>/);
-    if (!titleM) continue;
-
-    const coverM = cut.match(/<img[^>]+src="([^"]+)"/);
-    const timeM = cut.match(/<time>([\s\S]*?)<\/time>/);
-    const leagueM = cut.match(/<span>([^<]*)<\/span>\s*<time>/);
-    const title = stripTags(titleM[1]);
-
-    items.push({
-      id: `/replay/${idM[1]}`,
-      url: `${SITE}/replay/${idM[1]}?source=dooqiuluxiang`,
-      title,
-      cover: coverM ? coverM[1] : '',
-      time: timeM ? stripTags(timeM[1]) : '',
-      league: leagueM ? stripTags(leagueM[1]) : '',
-      ...parseTitle(title)
-    });
-  }
-
-  const pager = html.match(/<span>\s*(\d+)\s*\/\s*(\d+)\s*<\/span>/);
-
+/** 上游给的是 UTC 的 startsAt，这里按本机时区（北京时间）格式化 */
+function replayTime(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return { date: '', time: '', cn: '' };
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  const day = d.getDate();
   return {
-    items,
-    page: pager ? Number(pager[1]) : 1,
-    totalPages: pager ? Number(pager[2]) : 1
+    date: `${y}-${pad2(m)}-${pad2(day)}`,
+    time: `${pad2(m)}/${pad2(day)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`,
+    cn: `${y}年${m}月${day}日`
   };
 }
 
-/** 播放页的线路名与 m3u8 都写在 Nuxt 的 payload 里，按出现顺序配对 */
-function parseDetail(html) {
-  const decoded = html.replace(/\\u002F/g, '/');
-
-  const titleM = html.match(/<title>([\s\S]*?)<\/title>/);
-  const title = stripTags(titleM ? titleM[1] : '').replace(/\s*-\s*豆包直播.*$/, '');
-
-  const coverM = decoded.match(/https:\/\/[^"]*replay-thumbnails\/[^"]*\.(?:jpg|png|webp)/);
-
-  const lines = [];
-  const urlRe = /https:\/\/[^"\s]+?\.m3u8/g;
-  let m;
-
-  while ((m = urlRe.exec(decoded))) {
-    const url = m[0];
-    if (lines.some((l) => l.url === url)) continue;
-
-    // 往 URL 前面找最近的一个「xx回放」，就是这条线路的名字
-    const before = decoded.slice(Math.max(0, m.index - 400), m.index);
-    const labels = [...before.matchAll(/"([^"]{1,20}回放)"/g)];
-    const full = labels.length ? labels[labels.length - 1][1] : '回放';
-
-    lines.push({ label: full.replace(/回放$/, '') || '回放', full, url });
+/** 上游一页 20 条「线路」，同一场比赛的多条线路 matchId 相同 */
+async function fetchReplayRows(page) {
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const text = await fetchText(`${REPLAY_API}?page=${page}`, SITE + '/');
+      const data = JSON.parse(text);
+      return Array.isArray(data.items) ? data.items : [];
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 300 + attempt * 500));
+    }
   }
+  throw lastErr;
+}
 
-  const preferred = lines.findIndex((l) => /中文高清/.test(l.full));
+async function fetchReplayRowsByMatch(matchId) {
+  const text = await fetchText(`${REPLAY_API}?matchId=${encodeURIComponent(matchId)}`, SITE + '/');
+  const data = JSON.parse(text);
+  return Array.isArray(data.items) ? data.items : [];
+}
 
-  return { title, cover: coverM ? coverM[0] : '', lines, defaultIndex: preferred >= 0 ? preferred : 0 };
+/**
+ * 列表：边翻上游页边把同一场比赛的线路聚合成一张卡片。
+ * 上游一页 20 条里只有几条是 NBA，所以按「已聚合的比赛数」分页，
+ * 翻到够本页数量就停，翻页游标记在 scan 里。
+ */
+const scan = { at: 0, nextPage: 1, done: false, order: [], variants: new Map(), seen: new Set() };
+
+function resetScan() {
+  scan.at = Date.now();
+  scan.nextPage = 1;
+  scan.done = false;
+  scan.order = [];
+  scan.variants = new Map();
+  scan.seen = new Set();
+}
+
+async function ensureScan(page) {
+  const need = page * REPLAY_PAGE_SIZE;
+  while (scan.order.length < need && !scan.done) {
+    let rows;
+    try {
+      rows = await fetchReplayRows(scan.nextPage);
+    } catch {
+      // 上游抽风就先停下，别让整个列表接口挂掉
+      scan.done = true;
+      break;
+    }
+    scan.nextPage += 1;
+    if (!rows.length) {
+      scan.done = true;
+      break;
+    }
+
+    for (const row of rows) {
+      if (row.league !== NBA_LEAGUE) continue;
+      const mid = String(row.matchId || '');
+      if (!mid) continue;
+      if (!scan.seen.has(mid)) {
+        scan.seen.add(mid);
+        scan.order.push(mid);
+        scan.variants.set(mid, []);
+      }
+      const list = scan.variants.get(mid);
+      if (!list.some((v) => v.url === row.url)) list.push(row);
+    }
+
+    // 上游不足一页说明到底了
+    if (rows.length < 20) scan.done = true;
+    // 兜底：别为了凑数无限翻
+    if (scan.nextPage > 80) scan.done = true;
+    // 别把上游打得太密，容易被掐
+    await new Promise((r) => setTimeout(r, 120));
+  }
+}
+
+function absUrl(src) {
+  if (!src) return '';
+  if (src.startsWith('//')) return 'https:' + src;
+  if (src.startsWith('/')) return SITE + src;
+  return src;
+}
+
+/** 上游没截图时会塞一张占位图，直接用会显示成裂图，这里当作没有封面 */
+function coverOf(src) {
+  const url = absUrl(src || '');
+  return /replay-default\.svg/.test(url) ? '' : url;
+}
+
+/** 一场比赛 → 列表卡片（字段与老站点解析出来的一致，前端不用改） */
+function matchFromRows(matchId, rows) {
+  const sorted = rows
+    .slice()
+    .sort((a, b) => (Number(a.sort) || 0) - (Number(b.sort) || 0));
+  const primary = sorted.find((r) => /中文高清/.test(r.title || '')) || sorted[0] || {};
+  const t = replayTime(primary.startsAt);
+
+  return {
+    id: `/replay/${matchId}`,
+    url: `${SITE}/matches/${matchId}`,
+    title: `${t.cn} ${primary.home || ''} vs ${primary.away || ''} 赛事回放`,
+    cover: coverOf(primary.thumbnailPath),
+    time: t.time,
+    league: primary.league || NBA_LEAGUE,
+    date: t.date,
+    home: primary.home || '',
+    away: primary.away || ''
+  };
+}
+
+function matchLines(rows) {
+  const lines = [];
+  const seen = new Set();
+  const sorted = rows
+    .filter((r) => r && r.url)
+    .sort((a, b) => (Number(a.sort) || 0) - (Number(b.sort) || 0));
+
+  for (const row of sorted) {
+    if (seen.has(row.url)) continue;
+    seen.add(row.url);
+    const full = row.title || '回放';
+    lines.push({ label: full.replace(/回放$/, '') || '回放', full, url: row.url });
+  }
+  return lines;
 }
 
 // ---------------- 腾讯体育：球队/球员排名 ----------------
@@ -1060,19 +1126,29 @@ async function handleApi(req, res, url) {
     if (!CATEGORIES[category]) return json(res, 400, { error: '不支持的分类' });
 
     const force = url.searchParams.get('refresh') === '1';
+    // 首页请求时，半小时以上的旧扫描结果重新来一遍，保证能看到最新比赛
+    if (force || (page === 1 && Date.now() - scan.at > 30 * 60 * 1000)) resetScan();
+    if (!scan.at) scan.at = Date.now();
 
     try {
-      const key = `list:${category}:${page}`;
-      const data = await cached(key, async () => {
-        const html = await fetchText(`${SITE}/replays?category=${category}&page=${page}`);
-        const parsed = parseList(html);
-        // 只要 NBA 的比赛
-        parsed.items = parsed.items.filter((it) => it.league === 'NBA');
-        return { ...parsed, category };
-      }, { ttl: 'replay', force });
+      await ensureScan(page);
 
-      // 命中缓存时直接用本地数据，updatedAt 就是上次抓取时间
-      return json(res, 200, { ...data, updatedAt: (cache.get(key) || {}).at || Date.now() });
+      const start = (page - 1) * REPLAY_PAGE_SIZE;
+      const ids = scan.order.slice(start, start + REPLAY_PAGE_SIZE);
+      const items = ids.map((mid) => matchFromRows(mid, scan.variants.get(mid) || []));
+      const total = scan.order.length;
+      const totalPages = scan.done
+        ? Math.max(1, Math.ceil(total / REPLAY_PAGE_SIZE))
+        : Math.max(page + 1, Math.ceil(total / REPLAY_PAGE_SIZE));
+
+      return json(res, 200, {
+        items,
+        page,
+        totalPages,
+        total,
+        category,
+        updatedAt: scan.at
+      });
     } catch (err) {
       return json(res, 502, { error: '抓取失败', detail: String(err.message || err) });
     }
@@ -1162,14 +1238,33 @@ async function handleApi(req, res, url) {
 
   if (url.pathname === '/api/replay') {
     const id = url.searchParams.get('id') || '';
-    if (!/^\/replay\/\d+-\d+$/.test(id)) return json(res, 400, { error: 'id 不合法' });
+    const idM = id.match(/^\/replay\/(\d+)$/);
+    if (!idM) return json(res, 400, { error: 'id 不合法' });
+    const matchId = idM[1];
 
     try {
-      const data = await cached('detail:' + id, async () => {
-        const html = await fetchText(`${SITE}${id}?source=dooqiuluxiang`);
-        return parseDetail(html);
+      const data = await cached('detail:' + matchId, async () => {
+        let rows = [];
+        try {
+          rows = await fetchReplayRowsByMatch(matchId);
+        } catch {
+          // 接口拿不到就退回列表扫描时已经聚合的线路
+        }
+        if (!rows.length) rows = scan.variants.get(matchId) || [];
+
+        const base = matchFromRows(matchId, rows);
+        const lines = matchLines(rows);
+        const preferred = lines.findIndex((l) => /中文高清/.test(l.full));
+
+        return {
+          title: base.title,
+          cover: base.cover,
+          lines,
+          defaultIndex: preferred >= 0 ? preferred : 0
+        };
       }, { ttl: 5 * 60 * 1000, disk: false });
-      return json(res, 200, { id, url: `${SITE}${id}?source=dooqiuluxiang`, ...data });
+
+      return json(res, 200, { id, url: `${SITE}/matches/${matchId}`, ...data });
     } catch (err) {
       return json(res, 502, { error: '抓取失败', detail: String(err.message || err) });
     }
