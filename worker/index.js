@@ -1138,7 +1138,7 @@ async function handleTributeStats(request, url, env) {
   const recent = (meta.recent || []).map((r) => ({
     id: r.id || String(r.hash || '').slice(0, 8),
     at: r.at || '',
-    rank: store.kind === 'github' ? base + (r.rank || 0) : (r.rank || base),
+    rank: base + (r.rank || 0),
     ip: r.ip || '',
     loc: r.loc || '',
     ua: r.ua || '',

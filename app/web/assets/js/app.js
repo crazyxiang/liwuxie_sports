@@ -2547,6 +2547,28 @@
     el.playerTip.classList.remove('show');
   }
 
+  /** 全屏下按视频原始比例算出不裁剪、不拉伸的像素尺寸，兼容不支持 object-fit 的老 WebView */
+  function fitFullVideo() {
+    if (!state.playerFull) return;
+    var w = el.playerWrap.clientWidth;
+    var h = el.playerWrap.clientHeight;
+    var vw = el.video.videoWidth;
+    var vh = el.video.videoHeight;
+    if (!w || !h || !vw || !vh) return;
+    var ratio = vw / vh;
+    var box = w / h;
+    var pw, ph;
+    if (box > ratio) { ph = h; pw = Math.round(h * ratio); }
+    else { pw = w; ph = Math.round(w / ratio); }
+    el.video.style.width = pw + 'px';
+    el.video.style.height = ph + 'px';
+  }
+
+  function clearVideoFit() {
+    el.video.style.width = '';
+    el.video.style.height = '';
+  }
+
   /** 浏览器 / WebView 支持时同时进入原生全屏，不支持则用 CSS 全屏兜底 */
   function nativeFull(on) {
     var root = document.documentElement;
@@ -2585,10 +2607,11 @@
     }
     nativeRotate(full);
     if (full) {
-      // 用实测视口高度校准，避免老 WebView 的 100dvh/100vh 算错导致底部比分条被裁
-      try { el.playerWrap.style.height = window.innerHeight + 'px'; } catch (err) { /* 忽略 */ }
+      // 高度由 CSS 100vh/100dvh 负责，视频在 flex 容器内按比例完整居中，避免老 WebView 横屏瞬间高度算错裁掉底部
       if (el.video.paused) showBar(0); else hideBar();
       nativeFull(true);
+      fitFullVideo();
+      setTimeout(fitFullVideo, 80);
       var web = document.body.classList.contains('is-web');
       showPlayerTip(
         state.isLive
@@ -2600,6 +2623,7 @@
       );
     } else {
       seekStop();
+      clearVideoFit();
       el.playerWrap.style.height = '';
       nativeFull(false);
       hidePlayerTip();
@@ -2674,8 +2698,8 @@
     }
   }
 
-  // 倍速：1× → 1.25× → 1.5× → 2× → 3× 循环
-  var PLAY_RATES = [1, 1.25, 1.5, 2, 3];
+  // 倍速：1× → 2× → 3× 循环
+  var PLAY_RATES = [1, 2, 3];
   var rateIdx = 0;
 
   function applyRate() {
@@ -3838,7 +3862,14 @@
     if (!el.video.paused) showBar(1800);
   });
 
-  el.video.addEventListener('loadedmetadata', applyResume);
+  el.video.addEventListener('loadedmetadata', function () {
+    applyResume();
+    fitFullVideo();
+  });
+
+  el.video.addEventListener('playing', fitFullVideo);
+
+  window.addEventListener('resize', fitFullVideo);
 
   el.video.addEventListener('ended', clearResume);
 

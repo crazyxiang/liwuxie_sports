@@ -735,8 +735,21 @@ body {
   margin: 0;
   border: 0;
   border-radius: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   z-index: 60;
   box-shadow: none;
+}
+
+/* 全屏下视频按比例完整居中，不拉伸、不裁掉底部 */
+.player-wrap.is-full video {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  margin: auto;
 }
 
 /* 全屏下控制条浮在底部黑边，渐变减淡，不压画面自带的底部比分条 */
@@ -2625,11 +2638,11 @@ body.is-app .dl-entry {
     flex-wrap: wrap;
     align-items: center;
     gap: 10px 8px;
-    padding: 12px 48px 10px;
+    padding: 12px 16px 10px;
   }
 
   .brand {
-    flex: 1 1 auto;
+    flex: 0 1 auto;
     min-width: 0;
     gap: 10px;
   }
