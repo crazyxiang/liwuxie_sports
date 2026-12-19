@@ -1046,11 +1046,33 @@ function ghTributeStore(conf) {
   };
 }
 
+// 内存兜底：没绑 KV、也没配 GitHub 时，用进程内内存临时记录。
+// FaaS 实例重启后清空，只用于避免后台 503「未配置」报错；配了持久存储的环境不受影响。
+const MEM_STATE = { devices: {}, updatedAt: '', recent: [] };
+function memTributeStore() {
+  return {
+    kind: 'memory',
+    async read() {
+      const devices = MEM_STATE.devices;
+      const list = Object.keys(devices).map((h) => Object.assign({ id: h.slice(0, 8) }, devices[h]));
+      list.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+      return { total: list.length, updatedAt: MEM_STATE.updatedAt || '', recent: list.slice(0, 50) };
+    },
+    async getDevice(hash) { return MEM_STATE.devices[hash] || null; },
+    async write(hash, entry, total, updatedAt, recent) {
+      MEM_STATE.devices[hash] = entry;
+      MEM_STATE.updatedAt = updatedAt;
+      if (recent) MEM_STATE.recent = recent;
+    },
+    async flush() {}
+  };
+}
+
 function makeTributeStore(env) {
   if (env && env.TRIBUTE) return kvTributeStore(env.TRIBUTE);
   const conf = ghConf(env);
   if (conf) return ghTributeStore(conf);
-  return null;
+  return memTributeStore();
 }
 
 async function handleTribute(request, url, env) {

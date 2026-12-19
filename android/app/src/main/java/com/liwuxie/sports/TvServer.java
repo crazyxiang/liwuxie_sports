@@ -19,10 +19,12 @@ import java.net.URL;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -64,9 +66,14 @@ public class TvServer {
 
     /**
      * 致敬曼巴打卡墙线上后端地址：留空表示不写死任何域名。
-     * 以后绑了正式固定域名填到这里；未配置时本机不转发云端，打卡接口返回不可用。
+     * 以后绑了正式固定域名填到这里；未配置时本机不转发云端，改用进程内内存兜底。
      */
     public static String TRIBUTE_CLOUD = "";
+
+    // 本机内存打卡兜底：未配置线上后端时临时记录（重启清空），只用于避免后台 503 报错。
+    private static final Map<String, Map<String, Object>> TRIB_DEVICES = new HashMap<String, Map<String, Object>>();
+    private static final Object TRIB_LOCK = new Object();
+    private static final int TRIB_BASE_DEFAULT = 10000;
 
     private static final long TTL_FOREVER = -1L;
     private static final long TTL_REPLAY = -2L;
@@ -204,8 +211,8 @@ public class TvServer {
                 return;
             }
             if (path.startsWith("/api/tribute")) {
-                // 统一走线上后端，保证电视和电脑是同一份打卡数据
-                write(s.getOutputStream(), proxyTribute(path, query, "POST".equals(method)));
+                // 配置了线上后端就转发云端；未配置时用本机内存兜底，避免后台 503 报错
+                write(s.getOutputStream(), handleTributeLocal(path, query, qs, method));
                 return;
             }
             Response res;
@@ -284,6 +291,101 @@ public class TvServer {
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    /**
+     * 打卡 / 后台数据接口。配置了云端就转发；未配置时落本机内存（重启清空），
+     * 保证后台能打开、不再返回 503「未配置」。
+     */
+    private Response handleTributeLocal(String path, String query, Map<String, String> qs, String method) {
+        if (TRIBUTE_CLOUD != null && !TRIBUTE_CLOUD.trim().isEmpty()) {
+            return proxyTribute(path, query, "POST".equals(method));
+        }
+
+        boolean isStats = path.equals("/api/tribute/stats");
+        String hash = tribHash(qs.get("device"));
+
+        if (isStats) {
+            synchronized (TRIB_LOCK) {
+                List<Map.Entry<String, Map<String, Object>>> entries =
+                        new ArrayList<Map.Entry<String, Map<String, Object>>>(TRIB_DEVICES.entrySet());
+                Collections.sort(entries, new Comparator<Map.Entry<String, Map<String, Object>>>() {
+                    @Override
+                    public int compare(Map.Entry<String, Map<String, Object>> a, Map.Entry<String, Map<String, Object>> b) {
+                        return String.valueOf(b.getValue().get("at"))
+                                .compareTo(String.valueOf(a.getValue().get("at")));
+                    }
+                });
+                List<Map<String, Object>> recent = new ArrayList<Map<String, Object>>();
+                for (Map.Entry<String, Map<String, Object>> e : entries) {
+                    if (recent.size() >= 50) break;
+                    Map<String, Object> d = e.getValue();
+                    Map<String, Object> row = new LinkedHashMap<String, Object>();
+                    row.put("id", e.getKey().substring(0, 8));
+                    row.put("at", d.get("at"));
+                    row.put("rank", TRIB_BASE_DEFAULT + ((Number) d.get("rank")).intValue());
+                    row.put("ip", d.get("ip"));
+                    row.put("loc", d.get("loc"));
+                    row.put("ua", d.get("ua"));
+                    row.put("ref", d.get("ref"));
+                    recent.add(row);
+                }
+                return json(200, map(
+                        "count", TRIB_BASE_DEFAULT + TRIB_DEVICES.size(),
+                        "realCount", TRIB_DEVICES.size(),
+                        "base", TRIB_BASE_DEFAULT,
+                        "updatedAt", "",
+                        "recent", recent,
+                        "store", "memory"));
+            }
+        }
+
+        if (hash.isEmpty()) return json(400, map("error", "device 不合法"));
+        synchronized (TRIB_LOCK) {
+            Map<String, Object> entry = TRIB_DEVICES.get(hash);
+            int count = TRIB_DEVICES.size();
+            if ("POST".equals(method)) {
+                if (entry == null) {
+                    int rank = count + 1;
+                    Map<String, Object> rec = new LinkedHashMap<String, Object>();
+                    rec.put("at", isoNow());
+                    rec.put("rank", rank);
+                    rec.put("ip", "");
+                    rec.put("loc", "");
+                    rec.put("ua", UA);
+                    rec.put("ref", "");
+                    TRIB_DEVICES.put(hash, rec);
+                    return json(200, map("count", TRIB_BASE_DEFAULT + rank, "mine", true,
+                            "rank", TRIB_BASE_DEFAULT + rank, "added", true));
+                }
+                int erank = ((Number) entry.get("rank")).intValue();
+                return json(200, map("count", TRIB_BASE_DEFAULT + count, "mine", true,
+                        "rank", TRIB_BASE_DEFAULT + erank, "added", false));
+            }
+            int erank = entry != null ? ((Number) entry.get("rank")).intValue() : 0;
+            return json(200, map("count", TRIB_BASE_DEFAULT + count, "mine", entry != null,
+                    "rank", TRIB_BASE_DEFAULT + erank));
+        }
+    }
+
+    private static String tribHash(String raw) {
+        String id = raw == null ? "" : raw.trim();
+        if (!id.matches("[A-Za-z0-9_-]{16,64}")) return "";
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(id.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < d.length; i++) sb.append(String.format("%02x", d[i]));
+            return sb.substring(0, 32);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String isoNow() {
+        SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT);
+        f.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return f.format(new Date());
     }
 
     private static String statusText(int code) {        switch (code) {
