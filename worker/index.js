@@ -50,9 +50,14 @@ const TRIBUTE_BASE_DEFAULT = 10000;
 
 // ---------------- 抓取 ----------------
 
-async function upstream(target, { referer = SITE + '/', timeout = 15000 } = {}) {
+async function upstream(target, { referer = SITE + '/', timeout = 15000, stream = false, signal = null } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
+  // 客户端断开时同步中止上游抓取，不留僵尸请求
+  if (signal) {
+    if (signal.aborted) ctrl.abort();
+    else signal.addEventListener('abort', () => ctrl.abort(), { once: true });
+  }
   try {
     const headers = {
       'User-Agent': UA,
@@ -64,7 +69,9 @@ async function upstream(target, { referer = SITE + '/', timeout = 15000 } = {}) 
     if (!res.ok) throw new Error('HTTP ' + res.status);
     return res;
   } finally {
-    clearTimeout(timer);
+    // stream 模式下保留定时器，让超时覆盖响应体流式下载阶段，
+    // 防止上游挂起导致连接被无限占用（gateway 30 秒超时会先把页面拖死）
+    if (!stream) clearTimeout(timer);
   }
 }
 
@@ -465,7 +472,7 @@ async function rewritePlaylist(text, base, requestUrl, key) {
   return out.join('\n');
 }
 
-async function handleHls(url, requestUrl, env) {
+async function handleHls(url, requestUrl, env, requestSignal) {
   const target = url.searchParams.get('u') || '';
   const sig = url.searchParams.get('s') || '';
   const key = (env && env.HLS_KEY) || HLS_KEY_FALLBACK;
@@ -483,7 +490,7 @@ async function handleHls(url, requestUrl, env) {
   if (sig && sig !== expect) return json({ error: '地址未授权' }, 403);
 
   try {
-    const res = await upstream(parsed.toString(), { referer: '', timeout: 20000 });
+    const res = await upstream(parsed.toString(), { referer: '', timeout: 15000, stream: true, signal: requestSignal });
     const type = String(res.headers.get('content-type') || '');
     const isPlaylist = /mpegurl|m3u8/i.test(type) || /\.m3u8$/i.test(parsed.pathname);
 
@@ -1510,7 +1517,7 @@ async function handleApi(url, request, env, ctx) {
   }
 
   if (url.pathname === '/api/hls') {
-    return handleHls(url, request.url, env);
+    return handleHls(url, request.url, env, request.signal);
   }
 
   return json({ error: '接口不存在' }, 404);

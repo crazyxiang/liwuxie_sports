@@ -176,6 +176,7 @@
     pbFill: document.getElementById('pb-fill'),
     pbTrack: document.getElementById('pb-track'),
     pbFull: document.getElementById('pb-full'),
+    pbSpeed: document.getElementById('pb-speed'),
     video: document.getElementById('player'),
     playerState: document.getElementById('player-state'),
 
@@ -2584,7 +2585,9 @@
     }
     nativeRotate(full);
     if (full) {
-      if (document.body.classList.contains('is-touch')) showBar(3200);
+      // 用实测视口高度校准，避免老 WebView 的 100dvh/100vh 算错导致底部比分条被裁
+      try { el.playerWrap.style.height = window.innerHeight + 'px'; } catch (err) { /* 忽略 */ }
+      if (el.video.paused) showBar(0); else hideBar();
       nativeFull(true);
       var web = document.body.classList.contains('is-web');
       showPlayerTip(
@@ -2597,6 +2600,7 @@
       );
     } else {
       seekStop();
+      el.playerWrap.style.height = '';
       nativeFull(false);
       hidePlayerTip();
     }
@@ -2668,6 +2672,25 @@
       el.video.pause();
       showPlayerTip('已暂停', 1200);
     }
+  }
+
+  // 倍速：1× → 1.25× → 1.5× → 2× → 3× 循环
+  var PLAY_RATES = [1, 1.25, 1.5, 2, 3];
+  var rateIdx = 0;
+
+  function applyRate() {
+    var r = PLAY_RATES[rateIdx];
+    try { el.video.playbackRate = r; } catch (err) { /* 忽略 */ }
+    if (el.pbSpeed) {
+      el.pbSpeed.textContent = (r === 1 ? '1' : r) + '×';
+      el.pbSpeed.classList.toggle('is-on', r !== 1);
+    }
+  }
+
+  function cycleRate() {
+    rateIdx = (rateIdx + 1) % PLAY_RATES.length;
+    applyRate();
+    showPlayerTip('倍速 ' + (PLAY_RATES[rateIdx] === 1 ? '1' : PLAY_RATES[rateIdx]) + '×', 1200);
   }
 
   function seekBy(sec) {
@@ -3096,6 +3119,10 @@
 
   var wrapClickTimer = null;
   var wrapClickCount = 0;
+  // 长按左半屏快退、右半屏快进；松手后合成的 click 要忽略，避免误暂停
+  var holdTimer = null;
+  var holdFired = false;
+  var suppressClick = false;
 
   /** 按比例跳到指定位置，像其他播放器一样点哪播哪 */
   function seekToRatio(ratio) {
@@ -3226,6 +3253,16 @@
         if (state.screen !== 'replay') return;
         if (state.playerFull) exitPlayerFull();
         else enterPlayerFull();
+      });
+    }
+
+    // 倍速按钮：循环 1× → 1.25× → 1.5× → 2× → 3×
+    if (el.pbSpeed) {
+      el.pbSpeed.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (state.screen !== 'replay') return;
+        cycleRate();
       });
     }
   }
@@ -3700,8 +3737,35 @@
     });
   });
 
+  // 长按左半屏快退、右半屏快进（触屏）；松手后合成的 click 忽略，避免误暂停
+  function clearHoldSeek() {
+    if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+    if (holdFired) seekStop();
+    holdFired = false;
+  }
+
+  el.playerWrap.addEventListener('touchstart', function (e) {
+    if (state.screen !== 'replay' || state.isLive) return;
+    if (el.playerBar && el.playerBar.contains(e.target)) return;
+    var t = e.changedTouches[0];
+    var rect = el.playerWrap.getBoundingClientRect();
+    var dir = (t.clientX - rect.left) > rect.width / 2 ? 'right' : 'left';
+    holdFired = false;
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(function () {
+      holdFired = true;
+      suppressClick = true;
+      seekStart(dir);
+    }, 480);
+  }, { passive: true });
+
+  ['touchend', 'touchcancel'].forEach(function (name) {
+    el.playerWrap.addEventListener(name, clearHoldSeek);
+  });
+
   // 点视频：非全屏进入全屏；全屏中单击唤条 / 暂停，快速双击退出全屏
   el.playerWrap.addEventListener('click', function () {
+    if (suppressClick) { suppressClick = false; return; }
     if (state.screen !== 'replay') return;
 
     var isTouch = document.body.classList.contains('is-touch');
@@ -3756,9 +3820,9 @@
     el.bgmAudio.addEventListener(name, syncBgmUI);
   });
 
-  // 正常播放时进度条露一下就自动收起；暂停时一直显示
+  // 全屏播放时控制条收起不挡比分条；暂停时一直显示方便点位置；小窗保持露一下自动收起
   el.video.addEventListener('play', function () {
-    showBar(2600);
+    if (state.playerFull) hideBar(); else showBar(2600);
   });
 
   el.video.addEventListener('pause', function () {

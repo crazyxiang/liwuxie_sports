@@ -723,7 +723,10 @@ body {
 /* 放大播放：铺满整屏 */
 .player-wrap.is-full {
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
   width: 100%;
   height: 100%;
   height: 100vh;
@@ -739,6 +742,17 @@ body {
 /* 全屏下控制条浮在底部黑边，渐变减淡，不压画面自带的底部比分条 */
 .player-wrap.is-full .player-bar {
   background: linear-gradient(transparent, rgba(0, 0, 0, 0.5));
+}
+
+/* 全屏播放时控制条/进度条默认隐藏，不遮挡比分条；暂停或点屏幕时才唤出 */
+.player-wrap.is-full .player-bar {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.player-wrap.is-full .player-bar.show {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 body.player-full { overflow: hidden; }
@@ -834,6 +848,30 @@ body.player-full .glow { display: none; }
 
 .pb-full:hover { background: rgba(255, 255, 255, 0.28); }
 
+/* 倍速按钮：文字胶囊，循环 1× → 1.25× → 1.5× → 2× → 3× */
+.pb-speed {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 34px;
+  padding: 0 12px;
+  margin-left: 4px;
+  border: 0;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.pb-speed:hover { background: rgba(255, 255, 255, 0.28); }
+.pb-speed.is-on { color: #2a1206; background: linear-gradient(135deg, #ff6a2b, #ffa451); }
+
 /* 网页端：鼠标移上去就露进度条，并且进度条可点可拖 */
 body.is-web .player-wrap:hover .player-bar,
 body.is-web .player-bar.show {
@@ -849,6 +887,7 @@ body.is-web .pb-track {
 }
 
 body.is-web .pb-full { display: inline-flex; pointer-events: auto; }
+body.is-web .pb-speed { display: inline-flex; pointer-events: auto; }
 
 .player-wrap.is-full .pb-full { width: 44px; height: 44px; }
 .player-wrap.is-full .pb-full svg { width: 22px; height: 22px; }
@@ -892,6 +931,12 @@ body.is-touch .pb-full {
   display: inline-flex;
   pointer-events: auto;
   width: 40px;
+  height: 40px;
+}
+
+body.is-touch .pb-speed {
+  display: inline-flex;
+  pointer-events: auto;
   height: 40px;
 }
 
@@ -2287,19 +2332,19 @@ body.is-touch .player-wrap.is-full .pb-full svg { width: 26px; height: 26px; }
 
   .topbar {
     flex-wrap: wrap;
-    gap: 14px;
-    padding: 16px 48px;
+    gap: 10px;
+    padding: 12px 16px 0;
   }
 
   .brand-text h1 { font-size: 19px; letter-spacing: 1px; }
   .ball { width: 34px; height: 34px; }
 
-  .tabs { order: 3; width: 100%; }
+  .tabs { order: 3; width: 100%; margin-top: 2px; }
   .tab { flex: 1; padding: 9px 0; font-size: 13px; }
 
   .updated { display: none; }
 
-  .main { padding: 22px 48px 0; }
+  .main { padding: 18px 16px 0; }
   .list-head h2 { font-size: 21px; }
 
   .grid { gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
