@@ -592,7 +592,8 @@ function proxyUrl(abs) {
   return '/api/hls?u=' + encodeURIComponent(abs);
 }
 
-function rewritePlaylist(text, base) {
+// direct=true：清单内嵌套/切片保留上游绝对地址，浏览器直连 CDN；false：改成本站代理。
+function rewritePlaylist(text, base, direct) {
   return text
     .split(/\r?\n/)
     .map((line) => {
@@ -601,14 +602,16 @@ function rewritePlaylist(text, base) {
       if (t.startsWith('#')) {
         return line.replace(/URI="([^"]+)"/, (_, uri) => {
           try {
-            return 'URI="' + proxyUrl(new URL(uri, base).toString()) + '"';
+            const abs = new URL(uri, base).toString();
+            return 'URI="' + (direct ? abs : proxyUrl(abs)) + '"';
           } catch {
             return _;
           }
         });
       }
       try {
-        return proxyUrl(new URL(t, base).toString());
+        const abs = new URL(t, base).toString();
+        return direct ? abs : proxyUrl(abs);
       } catch {
         return line;
       }
@@ -1272,13 +1275,14 @@ async function handleApi(req, res, url) {
 
   if (url.pathname === '/api/hls') {
     const target = url.searchParams.get('u') || '';
+    const forceProxy = url.searchParams.get('force') === 'proxy';
     let parsed;
     try {
       parsed = new URL(target);
     } catch {
       return json(res, 400, { error: 'u 不合法' });
     }
-    if (parsed.protocol !== 'https:' || !isAllowed(target, parsed)) {
+    if (parsed.protocol !== 'https:' || (!forceProxy && !isAllowed(target, parsed))) {
       return json(res, 403, { error: '地址未授权' });
     }
 
@@ -1288,7 +1292,7 @@ async function handleApi(req, res, url) {
       const isPlaylist = /mpegurl|m3u8/i.test(type) || /\.m3u8$/i.test(parsed.pathname);
 
       if (isPlaylist) {
-        const body = rewritePlaylist(upstream.buffer.toString('utf8'), parsed.toString());
+        const body = rewritePlaylist(upstream.buffer.toString('utf8'), parsed.toString(), !forceProxy);
         res.writeHead(200, {
           'Content-Type': 'application/vnd.apple.mpegurl',
           'Access-Control-Allow-Origin': '*',

@@ -93,6 +93,7 @@
     listY: null,
     kobeY: null,
     hls: null,
+    hlsFallback: false,
     playerFull: false,
     // 直播网页播放
     isLive: false,
@@ -2487,6 +2488,9 @@
 
     var line = state.detail.lines[index];
     var src = api('/api/hls?u=' + encodeURIComponent(line.url));
+    // 兜底：直连上游被跨域/网络拦住时，改走本站代理（强制中转）
+    var proxySrc = api('/api/hls?u=' + encodeURIComponent(line.url) + '&force=proxy');
+    state.hlsFallback = false;
 
     var btns = el.lines.querySelectorAll('.line-btn');
     for (var i = 0; i < btns.length; i++) {
@@ -2517,10 +2521,15 @@
         el.video.play().catch(function () {});
       });
       hls.on(window.Hls.Events.ERROR, function (evt, data) {
-        if (data && data.fatal) {
-          el.playerState.hidden = false;
-          el.playerState.textContent = '播放失败，试试切换线路';
+        if (!data || !data.fatal) return;
+        var netErr = window.Hls.ErrorTypes && data.type === window.Hls.ErrorTypes.NETWORK_ERROR;
+        if (netErr && !state.hlsFallback) {
+          state.hlsFallback = true;
+          hls.loadSource(proxySrc);
+          return;
         }
+        el.playerState.hidden = false;
+        el.playerState.textContent = '播放失败，试试切换线路';
       });
       state.hls = hls;
     } else {

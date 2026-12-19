@@ -447,7 +447,9 @@ async function proxyUrl(abs, requestUrl, key) {
   return `/api/hls?u=${encodeURIComponent(abs)}&s=${sig}`;
 }
 
-async function rewritePlaylist(text, base, requestUrl, key) {
+// direct=true：清单内嵌套/切片保留上游绝对地址，浏览器直连 CDN，不经过本站中转（省站点出站流量）；
+// direct=false：全部改写成本站 /api/hls 代理地址（兜底/跨域受限时用）。
+async function rewritePlaylist(text, base, requestUrl, key, direct) {
   const out = [];
   for (const line of text.split(/\r?\n/)) {
     const t = line.trim();
@@ -456,7 +458,9 @@ async function rewritePlaylist(text, base, requestUrl, key) {
       const m = line.match(/URI="([^"]+)"/);
       if (m) {
         try {
-          out.push(line.replace(/URI="([^"]+)"/, `URI="${await proxyUrl(new URL(m[1], base).toString(), requestUrl, key)}"`));
+          const abs = new URL(m[1], base).toString();
+          const ref = direct ? abs : await proxyUrl(abs, requestUrl, key);
+          out.push(line.replace(/URI="([^"]+)"/, `URI="${ref}"`));
         } catch {
           out.push(line);
         }
@@ -464,7 +468,8 @@ async function rewritePlaylist(text, base, requestUrl, key) {
       continue;
     }
     try {
-      out.push(await proxyUrl(new URL(t, base).toString(), requestUrl, key));
+      const abs = new URL(t, base).toString();
+      out.push(direct ? abs : await proxyUrl(abs, requestUrl, key));
     } catch {
       out.push(line);
     }
@@ -475,6 +480,7 @@ async function rewritePlaylist(text, base, requestUrl, key) {
 async function handleHls(url, requestUrl, env, requestSignal) {
   const target = url.searchParams.get('u') || '';
   const sig = url.searchParams.get('s') || '';
+  const forceProxy = url.searchParams.get('force') === 'proxy';
   const key = (env && env.HLS_KEY) || HLS_KEY_FALLBACK;
 
   let parsed;
@@ -495,7 +501,7 @@ async function handleHls(url, requestUrl, env, requestSignal) {
     const isPlaylist = /mpegurl|m3u8/i.test(type) || /\.m3u8$/i.test(parsed.pathname);
 
     if (isPlaylist) {
-      const body = await rewritePlaylist(await res.text(), parsed.toString(), requestUrl, key);
+      const body = await rewritePlaylist(await res.text(), parsed.toString(), requestUrl, key, !forceProxy);
       return new Response(body, {
         headers: {
           ...CORS,
