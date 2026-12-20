@@ -480,7 +480,6 @@ async function rewritePlaylist(text, base, requestUrl, key, direct) {
 async function handleHls(url, requestUrl, env, requestSignal) {
   const target = url.searchParams.get('u') || '';
   const sig = url.searchParams.get('s') || '';
-  const forceProxy = url.searchParams.get('force') === 'proxy';
   const key = (env && env.HLS_KEY) || HLS_KEY_FALLBACK;
 
   let parsed;
@@ -501,7 +500,8 @@ async function handleHls(url, requestUrl, env, requestSignal) {
     const isPlaylist = /mpegurl|m3u8/i.test(type) || /\.m3u8$/i.test(parsed.pathname);
 
     if (isPlaylist) {
-      const body = await rewritePlaylist(await res.text(), parsed.toString(), requestUrl, key, !forceProxy);
+      // 上游切片校验 Referer，浏览器直连会 403；清单与切片一律经本站/本机代理转发。
+      const body = await rewritePlaylist(await res.text(), parsed.toString(), requestUrl, key, false);
       return new Response(body, {
         headers: {
           ...CORS,

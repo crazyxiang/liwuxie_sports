@@ -1275,14 +1275,13 @@ async function handleApi(req, res, url) {
 
   if (url.pathname === '/api/hls') {
     const target = url.searchParams.get('u') || '';
-    const forceProxy = url.searchParams.get('force') === 'proxy';
     let parsed;
     try {
       parsed = new URL(target);
     } catch {
       return json(res, 400, { error: 'u 不合法' });
     }
-    if (parsed.protocol !== 'https:' || (!forceProxy && !isAllowed(target, parsed))) {
+    if (parsed.protocol !== 'https:' || !isAllowed(target, parsed)) {
       return json(res, 403, { error: '地址未授权' });
     }
 
@@ -1292,7 +1291,8 @@ async function handleApi(req, res, url) {
       const isPlaylist = /mpegurl|m3u8/i.test(type) || /\.m3u8$/i.test(parsed.pathname);
 
       if (isPlaylist) {
-        const body = rewritePlaylist(upstream.buffer.toString('utf8'), parsed.toString(), !forceProxy);
+        // 上游切片校验 Referer，浏览器直连会 403；清单与切片一律经本机代理转发。
+        const body = rewritePlaylist(upstream.buffer.toString('utf8'), parsed.toString(), false);
         res.writeHead(200, {
           'Content-Type': 'application/vnd.apple.mpegurl',
           'Access-Control-Allow-Origin': '*',

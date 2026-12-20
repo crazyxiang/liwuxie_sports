@@ -839,6 +839,38 @@ body.player-full .glow { display: none; }
   border-radius: 999px;
 }
 
+/* 拖动 / 悬停进度条时的时间气泡：跟随位置，显示 预览时长 / 总时长 */
+.pb-bubble {
+  position: absolute;
+  bottom: 15px;
+  left: 0;
+  transform: translateX(-50%);
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.82);
+  color: #fff;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
+  z-index: 3;
+}
+
+.pb-bubble.show { opacity: 1; }
+
+.pb-bubble::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: -4px;
+  transform: translateX(-50%);
+  border: 4px solid transparent;
+  border-top-color: rgba(0, 0, 0, 0.82);
+  border-bottom: 0;
+}
+
 /* 右下角全屏按钮：只在网页端显示（body.is-web），APK 内保持原样 */
 .pb-full {
   display: none;

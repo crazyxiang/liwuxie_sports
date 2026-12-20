@@ -93,7 +93,7 @@
     listY: null,
     kobeY: null,
     hls: null,
-    hlsFallback: false,
+    scrubbing: false,
     playerFull: false,
     // 直播网页播放
     isLive: false,
@@ -176,6 +176,7 @@
     pbTotal: document.getElementById('pb-total'),
     pbFill: document.getElementById('pb-fill'),
     pbTrack: document.getElementById('pb-track'),
+    pbBubble: document.getElementById('pb-bubble'),
     pbFull: document.getElementById('pb-full'),
     pbSpeed: document.getElementById('pb-speed'),
     video: document.getElementById('player'),
@@ -2474,6 +2475,8 @@
   function destroyPlayer() {
     saveResume();
     stopLive();
+    state.scrubbing = false;
+    hidePreviewBubble();
     if (state.hls) {
       state.hls.destroy();
       state.hls = null;
@@ -2485,12 +2488,11 @@
 
   function playLine(index) {
     if (!state.detail || !state.detail.lines[index]) return;
+    state.scrubbing = false;
+    hidePreviewBubble();
 
     var line = state.detail.lines[index];
     var src = api('/api/hls?u=' + encodeURIComponent(line.url));
-    // 兜底：直连上游被跨域/网络拦住时，改走本站代理（强制中转）
-    var proxySrc = api('/api/hls?u=' + encodeURIComponent(line.url) + '&force=proxy');
-    state.hlsFallback = false;
 
     var btns = el.lines.querySelectorAll('.line-btn');
     for (var i = 0; i < btns.length; i++) {
@@ -2521,15 +2523,10 @@
         el.video.play().catch(function () {});
       });
       hls.on(window.Hls.Events.ERROR, function (evt, data) {
-        if (!data || !data.fatal) return;
-        var netErr = window.Hls.ErrorTypes && data.type === window.Hls.ErrorTypes.NETWORK_ERROR;
-        if (netErr && !state.hlsFallback) {
-          state.hlsFallback = true;
-          hls.loadSource(proxySrc);
-          return;
+        if (data && data.fatal) {
+          el.playerState.hidden = false;
+          el.playerState.textContent = '播放失败，试试切换线路';
         }
-        el.playerState.hidden = false;
-        el.playerState.textContent = '播放失败，试试切换线路';
       });
       state.hls = hls;
     } else {
@@ -2748,6 +2745,8 @@
 
   function syncProgress() {
     if (!el.pbCur) return;
+    // 拖动预览期间不被播放进度覆盖，松手后再统一刷新
+    if (state.scrubbing) return;
     var cur = el.video.currentTime || 0;
     var dur = el.video.duration;
     el.pbCur.textContent = fmtTime(cur);
@@ -3172,6 +3171,24 @@
     showBar(2200);
   }
 
+  // 拖动 / 悬停预览：只更新进度条与时间气泡，不立刻跳转，松手后才 seek
+  function previewSeek(ratio) {
+    var dur = el.video.duration || 0;
+    if (!dur || !isFinite(dur)) return;
+    var r = Math.max(0, Math.min(1, ratio));
+    var to = Math.max(0, Math.min(dur, dur * r));
+    el.pbFill.style.width = Math.min(100, (to / dur) * 100) + '%';
+    if (el.pbBubble) {
+      el.pbBubble.style.left = Math.min(100, r * 100) + '%';
+      el.pbBubble.textContent = fmtTime(to) + ' / ' + fmtTime(dur);
+      el.pbBubble.classList.add('show');
+    }
+  }
+
+  function hidePreviewBubble() {
+    if (el.pbBubble) el.pbBubble.classList.remove('show');
+  }
+
   function eventX(e) {
     var t = null;
     if (e.touches && e.touches.length) t = e.touches[0];
@@ -3217,6 +3234,7 @@
     // 网页和手机壳都要，电视没有触屏事件，加了也不影响遥控器
     if (el.pbTrack && el.playerBar) {
       var dragging = false;
+      var scrubRatio = 0;
 
       function usable() {
         return state.screen === 'replay' && !state.isLive;
@@ -3230,43 +3248,66 @@
           y >= r.top - pad && y <= r.bottom + Math.max(pad, 8);
       }
 
-      // 触屏：按下定位、按住拖动、松手结束；绑整个控制条，外扩区也点得到
+      // 触屏：按下预览、按住拖动、松手跳到最后位置；绑整个控制条，外扩区也点得到
       el.playerBar.addEventListener('touchstart', function (e) {
         if (!usable()) return;
         if (!barHit(eventX(e), eventY(e))) return;
         dragging = true;
+        state.scrubbing = true;
+        scrubRatio = ratioOfEvent(e);
         e.preventDefault();
         showBar(0);
-        seekToRatio(ratioOfEvent(e));
+        previewSeek(scrubRatio);
       }, { passive: false });
 
       el.playerBar.addEventListener('touchmove', function (e) {
         if (!dragging || !usable()) return;
         e.preventDefault();
-        seekToRatio(ratioOfEvent(e));
+        scrubRatio = ratioOfEvent(e);
+        previewSeek(scrubRatio);
       }, { passive: false });
 
       ['touchend', 'touchcancel'].forEach(function (name) {
-        el.playerBar.addEventListener(name, function () { dragging = false; });
+        el.playerBar.addEventListener(name, function () {
+          if (!dragging) return;
+          dragging = false;
+          state.scrubbing = false;
+          seekToRatio(scrubRatio);
+          hidePreviewBubble();
+        });
       });
 
-      // 鼠标：按下定位，拖出轨道也能继续拖，松手结束
+      // 鼠标：按下预览，拖出轨道也能继续拖，松手结束；悬停也显示位置预览
       el.playerBar.addEventListener('mousedown', function (e) {
         if (!usable()) return;
         if (!barHit(e.clientX, e.clientY)) return;
         dragging = true;
+        state.scrubbing = true;
+        scrubRatio = ratioFromX(e.clientX);
         e.preventDefault();
         e.stopPropagation();
         showBar(0);
-        seekToRatio(ratioOfEvent(e));
+        previewSeek(scrubRatio);
       });
 
       document.addEventListener('mousemove', function (e) {
-        if (!dragging || !usable()) return;
-        seekToRatio(ratioFromX(e.clientX));
+        if (!usable()) return;
+        if (dragging) {
+          scrubRatio = ratioFromX(e.clientX);
+          previewSeek(scrubRatio);
+        } else if (!touch) {
+          if (barHit(e.clientX, e.clientY)) previewSeek(ratioFromX(e.clientX));
+          else hidePreviewBubble();
+        }
       });
 
-      document.addEventListener('mouseup', function () { dragging = false; });
+      document.addEventListener('mouseup', function () {
+        if (!dragging) return;
+        dragging = false;
+        state.scrubbing = false;
+        seekToRatio(scrubRatio);
+        hidePreviewBubble();
+      });
 
       // 进度条区域的点击不要穿透成「放大 / 暂停」
       el.playerBar.addEventListener('click', function (e) {
