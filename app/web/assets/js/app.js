@@ -1160,7 +1160,17 @@
     if (!line) return;
     var btns = el.lines.querySelectorAll('.line-btn');
     for (var k = 0; k < btns.length; k++) btns[k].classList.toggle('is-active', k === i);
+    // 线上 https 页面不能嵌入 http 上游播放页：浏览器会按混合内容拦截，上游还带 X-Frame-Options。
+    // 这里提前给出明确提示；App 壳 / 本地 http 页面不是 https，不受影响，照常内嵌。
+    var blocked = location.protocol === 'https:' && /^http:/.test(line.url);
+    if (blocked) {
+      el.liveFrame.hidden = true;
+      el.lines.innerHTML =
+        '<div class="notice"><strong>网页浏览器无法播放直播</strong><span>该直播源为 http 播放页，受浏览器安全限制无法在网页内嵌，请安装无邪体育 App 观看直播。</span></div>';
+      return;
+    }
     // 先清空再挂新地址，避免旧线路的声音还留着
+    el.liveFrame.hidden = false;
     el.liveFrame.src = 'about:blank';
     el.liveFrame.src = line.url;
     showPlayerTip('线路：' + line.label, 2200);
@@ -2553,21 +2563,11 @@
     el.playerTip.classList.remove('show');
   }
 
-  /** 全屏下按视频原始比例算出不裁剪、不拉伸的像素尺寸，兼容不支持 object-fit 的老 WebView */
+  /** 全屏视频尺寸交给 CSS（100% 铺满 + object-fit:contain）完整居中；
+   *  不再用内联像素定尺寸，避免横屏/原生全屏高度未稳定时算错被裁掉底部 */
   function fitFullVideo() {
     if (!state.playerFull) return;
-    var w = el.playerWrap.clientWidth;
-    var h = el.playerWrap.clientHeight;
-    var vw = el.video.videoWidth;
-    var vh = el.video.videoHeight;
-    if (!w || !h || !vw || !vh) return;
-    var ratio = vw / vh;
-    var box = w / h;
-    var pw, ph;
-    if (box > ratio) { ph = h; pw = Math.round(h * ratio); }
-    else { pw = w; ph = Math.round(w / ratio); }
-    el.video.style.width = pw + 'px';
-    el.video.style.height = ph + 'px';
+    clearVideoFit();
   }
 
   function clearVideoFit() {
